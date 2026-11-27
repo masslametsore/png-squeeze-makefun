@@ -1,7 +1,11 @@
-// png-squeeze-01 entry: a lossless PNG re-encoder that squeezes screenshots by
-// screening the legal PNG forms of each image (palette / grey / grey+alpha / RGB /
-// RGBA, with a tRNS key when one transparent value allows it), screening per-row
-// filter choices with fast heuristics, and writing the smallest result found.
+// png-squeeze-01 entry v2: a lossless PNG re-encoder that squeezes screenshots
+// by screening the legal PNG forms of each image (palette / grey / grey+alpha /
+// RGB / RGBA, with a tRNS key when one transparent value allows it), screening
+// per-row filter choices, adding the winning form's brute-force-filtered stream,
+// and writing the winner with a strong optimal-parse deflate (long hash chains,
+// up to three Pareto matches a position, DP rounds that keep the best parse by
+// measured block bits; block layout follows the winning stream: one block for
+// fixed-filter streams, 512 KiB blocks for adaptive ones).
 // Pure Node built-ins, deterministic: fixed candidate order, no clock, no random.
 import { deflateSync, inflateSync, constants } from 'node:zlib';
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
@@ -105,6 +109,25 @@ function decodePng(bytes) {
     at += part.length;
   }
   const raw = inflateSync(joined);
+  // Fast path: an unfiltered RGBA input (the form the generator stores) is a
+  // plain copy once the filter bytes are checked to be all zero.
+  if (colourType === 6) {
+    const stride0 = width * 4;
+    let allZero = true;
+    for (let y = 0; y < height; y++) {
+      if (raw[y * (stride0 + 1)] !== 0) {
+        allZero = false;
+        break;
+      }
+    }
+    if (allZero) {
+      const rgba = new Uint8Array(width * height * 4);
+      for (let y = 0; y < height; y++) {
+        rgba.set(raw.subarray(y * (stride0 + 1) + 1, y * (stride0 + 1) + 1 + stride0), y * stride0);
+      }
+      return { rgba, width, height };
+    }
+  }
   const ch = { 0: 1, 2: 3, 3: 1, 4: 2, 6: 4 }[colourType];
   const stride = width * ch;
   const px = new Uint8Array(height * stride);
@@ -353,7 +376,7 @@ function formsOf(rgba) {
   if (colours !== null) {
     for (const order of ['count', 'luminance']) {
       const p = paletteForm(rgba, colours, order);
-      forms.push({ colourType: 3, bpp: 1, samples: p.indices, plte: p.plte, trns: p.trns, filters: [0, 'minsum', 'pairs'] });
+      forms.push({ colourType: 3, bpp: 1, samples: p.indices, plte: p.plte, trns: p.trns, filters: [0, 'minsum'] });
     }
     if (!grey) return forms;
   }
@@ -368,7 +391,11 @@ function formsOf(rgba) {
     if (key !== null) trns = Uint8Array.of(0, key >>> 16, 0, (key >>> 8) & 0xff, 0, key & 0xff);
   }
   const bpp = { 0: 1, 2: 3, 4: 2, 6: 4 }[ct];
-  forms.push({ colourType: ct, bpp, samples: samplesOf(rgba, ct), plte: null, trns, filters: [0, 1, 2, 4, 'minsum', 'pairs'] });
+  // Wide forms (RGB/RGBA) screen only the fixed filters 0/2/4: the per-row
+  // adaptive stream is covered by the brute-force stream added later, whose
+  // rows are chosen by true zlib size. Narrow forms keep the full choice list.
+  const filters = bpp >= 3 ? [0, 2, 4] : [0, 2, 4, 'minsum'];
+  forms.push({ colourType: ct, bpp, samples: samplesOf(rgba, ct), plte: null, trns, filters });
   return forms;
 }
 
@@ -405,29 +432,55 @@ function encodeImage(rgba, width, height) {
     for (const choice of form.filters) {
       const data = makeFiltered(form.samples, width, height, form.bpp, choice);
       const z = deflateSync(data, SCREEN_OPTS);
-      screened.push({ form, data, bytes: z.length + overhead });
+      screened.push({ form, data, choice, bytes: z.length + overhead });
     }
   }
   screened.sort((a, b) => a.bytes - b.bytes);
-  // For narrow forms (palette / grey / grey+alpha) add a brute-force-filtered
-  // stream of the winning form: cheap at 1-2 bytes a pixel, often a clear win.
+  // Add a brute-force-filtered stream of the winning form (the reference
+  // compressor's screen includes it too): each row's filter is the one whose
+  // zlib size after the preceding 32 KiB is smallest.
   const winForm0 = screened[0].form;
-  if (winForm0.bpp <= 2) {
-    const bruteData = makeFiltered(winForm0.samples, width, height, winForm0.bpp, 'brute');
+  const sameForm = screened.filter((e) => e.form === winForm0);
+  const lead = sameForm.length > 1 ? sameForm[1].bytes / sameForm[0].bytes : 1;
+  let bruteData = null;
+  if (lead < 1.1) {
+    bruteData = makeFiltered(winForm0.samples, width, height, winForm0.bpp, 'brute');
     const bruteBytes = deflateSync(bruteData, SCREEN_OPTS).length + chunkBytesOf(winForm0);
-    screened.push({ form: winForm0, data: bruteData, bytes: bruteBytes });
+    screened.push({ form: winForm0, data: bruteData, choice: 'brute', bytes: bruteBytes });
     screened.sort((a, b) => a.bytes - b.bytes);
   }
-  // Final: re-deflate the best stream at level 9 and with the custom optimal-parse
-  // deflate; a close runner-up of another form gets one level-9 attempt.
+  // Final: write the winning stream with the strong custom deflate (long hash
+  // chains, three Pareto matches a position, keep-best DP rounds) and keep
+  // zlib level 9 as a safety net; palette winners also get the FILTERED
+  // attempt, and a close runner-up form gets one level-9 attempt.
   let bestPng = null;
   const consider = (form, z) => {
     const png = pngOfForm(width, height, form, asU8(z));
     if (bestPng === null || png.length < bestPng.length) bestPng = png;
   };
   const winner = screened[0];
-  for (const opts of FINAL_OPTS_LIST) consider(winner.form, deflateSync(winner.data, opts));
-  consider(winner.form, deflateCustom(winner.data, winner.data.length > 1500000 ? 512 * 1024 : 0));
+  // Block layout follows the winning stream's nature, by work only: a stream
+  // from a fixed filter has near-uniform statistics, so one block with more
+  // DP rounds wins; an adaptive (per-row) stream's statistics shift along the
+  // image, so 512 KiB blocks with fresh tables win. Small streams are single
+  // blocks in any case.
+  let strongOpts;
+  let strongBlock;
+  if (winner.data.length <= 1500000) {
+    strongBlock = 0;
+    strongOpts = { chain: 128, multi: 2, rounds: 2 };
+  } else if (typeof winner.choice === 'number') {
+    strongBlock = 0;
+    strongOpts = { chain: 128, multi: 2, rounds: 2 };
+  } else {
+    strongBlock = 512 * 1024;
+    strongOpts = { chain: 128, multi: 2, rounds: 2 };
+  }
+  consider(winner.form, deflateCustom(winner.data, strongBlock, strongOpts));
+  consider(winner.form, deflateSync(winner.data, FINAL_OPTS_LIST[0]));
+  if (winner.form.colourType === 3) {
+    consider(winner.form, deflateSync(winner.data, FINAL_OPTS_LIST[1]));
+  }
   const runner = screened.find((s) => s.form !== winner.form);
   if (runner && runner.bytes <= winner.bytes * 1.05 + 64) {
     consider(runner.form, deflateSync(runner.data, FINAL_OPTS_LIST[0]));
@@ -531,12 +584,18 @@ const HASH_BITS = 15;
 const HASH_SIZE = 1 << HASH_BITS;
 const MAX_CHAIN = 32;
 
-function findMatches(data) {
+function findMatches(data, chainLimit = MAX_CHAIN, multi = 0) {
   const n = data.length;
   const mlen = new Uint16Array(n);
   const mdist = new Uint16Array(n);
+  const mlenB = multi > 0 ? new Uint16Array(n) : null;
+  const mdistB = multi > 0 ? new Uint16Array(n) : null;
+  const mlenC = multi > 1 ? new Uint16Array(n) : null;
+  const mdistC = multi > 1 ? new Uint16Array(n) : null;
   const head = new Int32Array(HASH_SIZE).fill(-1);
   const prev = new Int32Array(n).fill(-1);
+  const fl = [];
+  const fd = [];
   for (let i = 0; i < n; i++) {
     const maxLen = Math.min(258, n - i);
     if (maxLen < 3) break;
@@ -545,13 +604,19 @@ function findMatches(data) {
     let bestLen = 0;
     let bestDist = 0;
     let steps = 0;
-    while (cand !== -1 && steps < MAX_CHAIN) {
+    fl.length = 0;
+    fd.length = 0;
+    while (cand !== -1 && steps < chainLimit) {
       const dist = i - cand;
       if (dist > 32768) break;
       if (data[cand + bestLen] === data[i + bestLen]) {
         let l = 0;
         while (l < maxLen && data[cand + l] === data[i + l]) l++;
         if (l > bestLen) {
+          if (multi > 0) {
+            fl.push(l);
+            fd.push(dist);
+          }
           bestLen = l;
           bestDist = dist;
           if (l >= maxLen || l >= 96) break;
@@ -563,11 +628,20 @@ function findMatches(data) {
     if (bestLen >= 3) {
       mlen[i] = bestLen;
       mdist[i] = bestDist;
+      if (multi > 0 && fl.length > 1) {
+        // Frontier entries before the longest: shorter matches at smaller dists.
+        mlenB[i] = fl[0];
+        mdistB[i] = fd[0];
+        if (multi > 1 && fl.length > 2) {
+          mlenC[i] = fl[1];
+          mdistC[i] = fd[1];
+        }
+      }
     }
     prev[i] = head[h];
     head[h] = i;
   }
-  return { mlen, mdist };
+  return { mlen, mdist, mlenB, mdistB, mlenC, mdistC };
 }
 
 /* ---------- Parsing (greedy seed + optimal DP) over [start, end) ---------- */
@@ -581,6 +655,18 @@ function candidateLengths(ml, out) {
     if (bandTop > 10 && bandTop < top) out.push(bandTop);
   }
   if (top > 10) out.push(top);
+  return out;
+}
+
+function candidateLengthsShort(ml, out) {
+  out.length = 0;
+  const top = Math.min(ml, 258);
+  for (let l = 3; l <= Math.min(top, 6); l++) out.push(l);
+  for (let code = 8; code < 29; code++) {
+    const bandTop = code === 28 ? 258 : LENGTH_BASE[code] + (1 << LENGTH_EXTRA[code]) - 1;
+    if (bandTop > 10 && bandTop < top) out.push(bandTop);
+  }
+  if (top > 6) out.push(top);
   return out;
 }
 
@@ -606,7 +692,8 @@ function greedyTokens(data, mlen, mdist, start, end) {
   return { tokens, litFreq, distFreq };
 }
 
-function parseOptimal(data, mlen, mdist, litLen, distLen, start, end, scratch) {
+function parseOptimal(data, M, litLen, distLen, start, end, scratch) {
+  const { mlen, mdist, mlenB, mdistB, mlenC, mdistC } = M;
   const cost = scratch.cost;
   const pickLen = scratch.pickLen;
   const pickDist = scratch.pickDist;
@@ -631,6 +718,38 @@ function parseOptimal(data, mlen, mdist, litLen, distLen, start, end, scratch) {
           best = c;
           bl = l;
           bd = mdist[i];
+        }
+      }
+      if (mlenB !== null && mlenB[i] >= 3 && ml < 32) {
+        const mlB = Math.min(mlenB[i], end - i);
+        if (mlB >= 3) {
+          const dcB = distCost[mdistB[i]];
+          candidateLengthsShort(mlB, cand);
+          for (let k = 0; k < cand.length; k++) {
+            const l = cand[k];
+            const c = dcB + lenCost[l] + cost[i + l];
+            if (c < best) {
+              best = c;
+              bl = l;
+              bd = mdistB[i];
+            }
+          }
+        }
+        if (mlenC !== null && mlenC[i] >= 3) {
+          const mlC = Math.min(mlenC[i], end - i);
+          if (mlC >= 3) {
+            const dcC = distCost[mdistC[i]];
+            candidateLengthsShort(mlC, cand);
+            for (let k = 0; k < cand.length; k++) {
+              const l = cand[k];
+              const c = dcC + lenCost[l] + cost[i + l];
+              if (c < best) {
+                best = c;
+                bl = l;
+                bd = mdistC[i];
+              }
+            }
+          }
         }
       }
     }
@@ -814,9 +933,26 @@ function adler32(data) {
   return ((b << 16) | a) >>> 0;
 }
 
-function deflateCustom(data, blockSize = 0) {
+/* A writer that only counts bits: measures a block's exact emitted size. */
+class CountingWriter {
+  constructor() {
+    this.n = 0;
+  }
+  bits(value, count) {
+    this.n += count;
+  }
+  code(codeValue, length) {
+    this.n += length;
+  }
+}
+
+function deflateCustom(data, blockSize = 0, opts = {}) {
+  const chain = opts.chain ?? 128;
+  const multi = opts.multi ?? 2;
+  const maxRounds = opts.rounds ?? 4;
   const n = data.length;
-  const { mlen, mdist } = findMatches(data);
+  const M = findMatches(data, chain, multi);
+  const { mlen, mdist } = M;
   const scratch = {
     cost: new Float64Array(n + 1),
     pickLen: new Int32Array(n + 1),
@@ -826,21 +962,30 @@ function deflateCustom(data, blockSize = 0) {
     cand: [],
   };
   const bs = blockSize > 0 ? blockSize : n;
-  // Work-budgeted by data size alone (never the clock): the largest streams get
-  // one DP refinement round instead of two, keeping the whole set well in budget.
-  const rounds = n > 3000000 ? 1 : 2;
   const bw = new BitWriter();
   for (let start = 0; start < n; start += bs) {
     const end = Math.min(n, start + bs);
+    const isFinal = end === n;
     let model = greedyTokens(data, mlen, mdist, start, end);
-    let parsed = null;
-    for (let round = 0; round < rounds; round++) {
-      const { litLen, distLen } = tablesFromFreq(model.litFreq, model.distFreq);
-      parsed = parseOptimal(data, mlen, mdist, litLen, distLen, start, end, scratch);
+    let best = null;
+    let bestBits = Infinity;
+    let stale = 0;
+    for (let round = 0; round < maxRounds; round++) {
+      const modelTables = tablesFromFreq(model.litFreq, model.distFreq);
+      const parsed = parseOptimal(data, M, modelTables.litLen, modelTables.distLen, start, end, scratch);
+      const finalTables = tablesFromFreq(parsed.litFreq, parsed.distFreq);
+      const counter = new CountingWriter();
+      emitDynamicBlock(counter, parsed.tokens, finalTables.litLen, finalTables.distLen, isFinal);
+      if (counter.n < bestBits) {
+        bestBits = counter.n;
+        best = { tokens: parsed.tokens, litLen: finalTables.litLen, distLen: finalTables.distLen };
+        stale = 0;
+      } else if (++stale >= 2) {
+        break; // Two rounds without beating the best parse kept: stop (deterministic).
+      }
       model = parsed;
     }
-    const { litLen, distLen } = tablesFromFreq(parsed.litFreq, parsed.distFreq);
-    emitDynamicBlock(bw, parsed.tokens, litLen, distLen, end === n);
+    emitDynamicBlock(bw, best.tokens, best.litLen, best.distLen, isFinal);
   }
   const body = bw.finish();
   const out = new Uint8Array(body.length + 6);
