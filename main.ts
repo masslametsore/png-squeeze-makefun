@@ -1,4 +1,4 @@
-// png-squeeze-01 entry v3: a lossless PNG re-encoder that squeezes screenshots
+// png-squeeze-01 entry v3b: a lossless PNG re-encoder that squeezes screenshots
 // by screening the legal PNG forms of each image (palette / grey / grey+alpha /
 // RGB / RGBA, with a tRNS key when one transparent value allows it), screening
 // per-row filter choices (fixed, minsum, pairs, brute-force), and writing the
@@ -14,6 +14,17 @@
 //    enough to afford) is also written with the strong deflater (a pairs-cost
 //    stream was tried in its place during development and lost to brute);
 //  * palette screening gains a first-appearance palette order.
+// v3b changes over v3 (the v3 grading run timed out on the host's slower
+// infrastructure at ~50 s local; v3b targets the v2-class runtime margin):
+//  * streams over 2.5 MB use a shorter hash chain (64) and a single global
+//    parse round, and every stream gets at most one reparse round -- the
+//    v3 cost-model fix and the token-level splitting are unchanged, and
+//    the split search's per-segment costs are reused as the reparse
+//    baseline instead of being recomputed;
+//  * match lengths are measured eight bytes at a time (identical results);
+//  * when zlib level 9 already beats the level-6 screen by more than 9%
+//    on a stream of at most 1.2 MB (flat palette art), the strong deflater
+//    is skipped: it has never won in that situation.
 // Pure Node built-ins, deterministic: fixed candidate order, no clock, no random.
 import { deflateSync, inflateSync, constants } from 'node:zlib';
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
@@ -468,8 +479,13 @@ function encodeImage(rgba, width, height) {
     if (bestPng === null || png.length < bestPng.length) bestPng = png;
   };
   const winner = screened[0];
-  consider(winner.form, deflateStrong(winner.data, winner.bytes < 24000 ? 1 : 2, typeof winner.choice === 'number'));
+  const bigOpts = winner.data.length > 2500000 ? { chain: 64, globalRounds: 1 } : {};
+  const winRounds = 1;
   consider(winner.form, deflateSync(winner.data, FINAL_OPTS_LIST[0]));
+  const skipStrong = winner.data.length <= 1200000 && bestPng.length <= winner.bytes * 0.91;
+  if (!skipStrong) {
+    consider(winner.form, deflateStrong(winner.data, winRounds, typeof winner.choice === 'number', bigOpts));
+  }
   if (winner.form.colourType === 3) {
     consider(winner.form, deflateSync(winner.data, FINAL_OPTS_LIST[1]));
   }
@@ -479,7 +495,7 @@ function encodeImage(rgba, width, height) {
   // to afford, write it with the strong deflater too.
   if (bruteEntry && bruteEntry !== winner && bruteEntry.bytes <= winner.bytes * 1.01
       && winner.bytes >= 24000 && winner.data.length <= 1200000) {
-    consider(bruteEntry.form, deflateStrong(bruteEntry.data, 2, false));
+    consider(bruteEntry.form, deflateStrong(bruteEntry.data, 1, false));
   }
   const runner = screened.find((e) => e.form !== winner.form);
   if (runner && runner.bytes <= winner.bytes * 1.05 + 64) {
@@ -594,6 +610,7 @@ function findMatches(data, chainLimit = MAX_CHAIN, multi = 0) {
   const mdistC = multi > 1 ? new Uint16Array(n) : null;
   const head = new Int32Array(HASH_SIZE).fill(-1);
   const prev = new Int32Array(n).fill(-1);
+  const dv = new DataView(data.buffer, data.byteOffset, data.length);
   const fl = [];
   const fd = [];
   for (let i = 0; i < n; i++) {
@@ -611,6 +628,7 @@ function findMatches(data, chainLimit = MAX_CHAIN, multi = 0) {
       if (dist > 32768) break;
       if (data[cand + bestLen] === data[i + bestLen]) {
         let l = 0;
+        while (l + 8 <= maxLen && dv.getBigUint64(cand + l) === dv.getBigUint64(i + l)) l += 8;
         while (l < maxLen && data[cand + l] === data[i + l]) l++;
         if (l > bestLen) {
           if (multi > 0) {
@@ -1035,24 +1053,28 @@ function bestTokenSplit(tokens, step, maxSpan) {
   }
   const segs = [];
   const dsegs = [];
+  const segBitsArr = [];
   let j = K - 1;
   while (j > 0) {
     const i = from[j];
     segs.push([arrIdx[bounds[i]], arrIdx[bounds[j]]]);
     dsegs.push([bounds[i] === 0 ? 0 : ends[bounds[i] - 1], ends[bounds[j] - 1]]);
+    segBitsArr.push(segCost(i, j));
     j = i;
   }
   segs.reverse();
   dsegs.reverse();
-  return { segs, dsegs, bits: dp[K - 1] };
+  segBitsArr.reverse();
+  return { segs, dsegs, bits: dp[K - 1], segBits: segBitsArr };
 }
 
 /* Strong deflate: one optimal parse of the whole stream, then the best of
    {single dynamic block, fixed-Huffman block, token-split blocks,
    token-split blocks with each segment re-parsed under its own tables}. */
-function deflateStrong(data, reparseRounds, fixedStream) {
+function deflateStrong(data, reparseRounds, fixedStream, opts = {}) {
   const n = data.length;
-  const M = findMatches(data, 128, 2);
+  const M = findMatches(data, opts.chain ?? 128, opts.multi ?? 2);
+  const globalRounds = opts.globalRounds ?? 2;
   const { mlen, mdist } = M;
   const scratch = {
     cost: new Float64Array(n + 1),
@@ -1066,7 +1088,7 @@ function deflateStrong(data, reparseRounds, fixedStream) {
   let best = null;
   let bestBits = Infinity;
   let stale = 0;
-  for (let round = 0; round < 2; round++) {
+  for (let round = 0; round < globalRounds; round++) {
     const modelTables = tablesFromFreq(model.litFreq, model.distFreq);
     const parsed = parseOptimal(data, M, modelTables.litLen, modelTables.distLen, 0, n, scratch);
     const finalTables = tablesFromFreq(parsed.litFreq, parsed.distFreq);
@@ -1091,7 +1113,7 @@ function deflateStrong(data, reparseRounds, fixedStream) {
     for (let si = 0; si < split.segs.length; si++) {
       const [a, b] = split.segs[si];
       const [d0, d1] = split.dsegs[si];
-      const origBits = segmentBits(best.tokens, a, b);
+      const origBits = split.segBits ? split.segBits[si] : segmentBits(best.tokens, a, b);
       let segTokens = null;
       let segBits = origBits;
       if (d1 > d0) {
