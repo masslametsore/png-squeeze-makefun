@@ -1,11 +1,19 @@
-// png-squeeze-01 entry v2: a lossless PNG re-encoder that squeezes screenshots
+// png-squeeze-01 entry v3: a lossless PNG re-encoder that squeezes screenshots
 // by screening the legal PNG forms of each image (palette / grey / grey+alpha /
 // RGB / RGBA, with a tRNS key when one transparent value allows it), screening
-// per-row filter choices, adding the winning form's brute-force-filtered stream,
-// and writing the winner with a strong optimal-parse deflate (long hash chains,
-// up to three Pareto matches a position, DP rounds that keep the best parse by
-// measured block bits; block layout follows the winning stream: one block for
-// fixed-filter streams, 512 KiB blocks for adaptive ones).
+// per-row filter choices (fixed, minsum, pairs, brute-force), and writing the
+// winner with a strong optimal-parse deflate. v3 changes over v2:
+//  * the DP cost model charges the maximum code length (15) for symbols the
+//    model table does not cover -- in v2 they cost 0, which quietly poisoned
+//    parses whose model alphabet was small (per-block tables above all);
+//  * the winning stream is written as ONE optimal parse, then split into
+//    segments by an exact-cost search over token boundaries, and each segment
+//    is re-parsed with its own tables as the cost model (zopfli-style block
+//    splitting + local reparse), keeping the best token list per segment;
+//  * a brute-force stream within 1% of the winner's screen size (and small
+//    enough to afford) is also written with the strong deflater (a pairs-cost
+//    stream was tried in its place during development and lost to brute);
+//  * palette screening gains a first-appearance palette order.
 // Pure Node built-ins, deterministic: fixed candidate order, no clock, no random.
 import { deflateSync, inflateSync, constants } from 'node:zlib';
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
@@ -348,6 +356,7 @@ function paletteForm(rgba, colours, order) {
     const ty = y.rgba[3] === 255 ? 1 : 0;
     if (tx !== ty) return tx - ty;
     if (tx === 0 && x.rgba[3] !== y.rgba[3]) return x.rgba[3] - y.rgba[3];
+    if (order === 'first') return 0;
     if (order === 'luminance') return lum(x) - lum(y) || x.word - y.word;
     return y.count - x.count || x.word - y.word;
   });
@@ -374,7 +383,7 @@ function formsOf(rgba) {
   const { opaque, grey, colours } = analyse(rgba);
   const forms = [];
   if (colours !== null) {
-    for (const order of ['count', 'luminance']) {
+    for (const order of ['count', 'luminance', 'first']) {
       const p = paletteForm(rgba, colours, order);
       forms.push({ colourType: 3, bpp: 1, samples: p.indices, plte: p.plte, trns: p.trns, filters: [0, 'minsum'] });
     }
@@ -425,7 +434,7 @@ function chunkBytesOf(form) {
 }
 
 function encodeImage(rgba, width, height) {
-  // Screen every (form, filter choice) at zlib level 6, keep the two best.
+  // Screen every (form, filter choice) at zlib level 6, keep the best.
   const screened = [];
   for (const form of formsOf(rgba)) {
     const overhead = chunkBytesOf(form);
@@ -442,46 +451,37 @@ function encodeImage(rgba, width, height) {
   const winForm0 = screened[0].form;
   const sameForm = screened.filter((e) => e.form === winForm0);
   const lead = sameForm.length > 1 ? sameForm[1].bytes / sameForm[0].bytes : 1;
-  let bruteData = null;
+  let bruteEntry = null;
   if (lead < 1.1) {
-    bruteData = makeFiltered(winForm0.samples, width, height, winForm0.bpp, 'brute');
-    const bruteBytes = deflateSync(bruteData, SCREEN_OPTS).length + chunkBytesOf(winForm0);
-    screened.push({ form: winForm0, data: bruteData, choice: 'brute', bytes: bruteBytes });
+    const bd = makeFiltered(winForm0.samples, width, height, winForm0.bpp, 'brute');
+    bruteEntry = { form: winForm0, data: bd, choice: 'brute', bytes: deflateSync(bd, SCREEN_OPTS).length + chunkBytesOf(winForm0) };
+    screened.push(bruteEntry);
     screened.sort((a, b) => a.bytes - b.bytes);
   }
-  // Final: write the winning stream with the strong custom deflate (long hash
-  // chains, three Pareto matches a position, keep-best DP rounds) and keep
-  // zlib level 9 as a safety net; palette winners also get the FILTERED
-  // attempt, and a close runner-up form gets one level-9 attempt.
+  // Final: write the winning stream with the strong deflater (optimal parse,
+  // exact-cost token splitting, per-segment reparse) and keep zlib level 9 as
+  // a safety net; palette winners also get the FILTERED attempt, and a close
+  // runner-up form gets one level-9 attempt.
   let bestPng = null;
   const consider = (form, z) => {
     const png = pngOfForm(width, height, form, asU8(z));
     if (bestPng === null || png.length < bestPng.length) bestPng = png;
   };
   const winner = screened[0];
-  // Block layout follows the winning stream's nature, by work only: a stream
-  // from a fixed filter has near-uniform statistics, so one block with more
-  // DP rounds wins; an adaptive (per-row) stream's statistics shift along the
-  // image, so 512 KiB blocks with fresh tables win. Small streams are single
-  // blocks in any case.
-  let strongOpts;
-  let strongBlock;
-  if (winner.data.length <= 1500000) {
-    strongBlock = 0;
-    strongOpts = { chain: 128, multi: 2, rounds: 2 };
-  } else if (typeof winner.choice === 'number') {
-    strongBlock = 0;
-    strongOpts = { chain: 128, multi: 2, rounds: 2 };
-  } else {
-    strongBlock = 512 * 1024;
-    strongOpts = { chain: 128, multi: 2, rounds: 2 };
-  }
-  consider(winner.form, deflateCustom(winner.data, strongBlock, strongOpts));
+  consider(winner.form, deflateStrong(winner.data, winner.bytes < 24000 ? 1 : 2, typeof winner.choice === 'number'));
   consider(winner.form, deflateSync(winner.data, FINAL_OPTS_LIST[0]));
   if (winner.form.colourType === 3) {
     consider(winner.form, deflateSync(winner.data, FINAL_OPTS_LIST[1]));
   }
-  const runner = screened.find((s) => s.form !== winner.form);
+  // Brute runner-up stream: screen order does not always predict the strong
+  // deflater's winner, so when the brute stream's screen size is within 1%
+  // of the winner's, the winner is not tiny, and the stream is small enough
+  // to afford, write it with the strong deflater too.
+  if (bruteEntry && bruteEntry !== winner && bruteEntry.bytes <= winner.bytes * 1.01
+      && winner.bytes >= 24000 && winner.data.length <= 1200000) {
+    consider(bruteEntry.form, deflateStrong(bruteEntry.data, 2, false));
+  }
+  const runner = screened.find((e) => e.form !== winner.form);
   if (runner && runner.bytes <= winner.bytes * 1.05 + 64) {
     consider(runner.form, deflateSync(runner.data, FINAL_OPTS_LIST[0]));
   }
@@ -699,12 +699,20 @@ function parseOptimal(data, M, litLen, distLen, start, end, scratch) {
   const pickDist = scratch.pickDist;
   const lenCost = scratch.lenCost;
   const distCost = scratch.distCost;
-  for (let l = 3; l <= 258; l++) lenCost[l] = litLen[LEN_CODE_OF[l]] + LEN_EXTRA_OF[l];
-  for (let d = 1; d <= 32768; d++) distCost[d] = distLen[DIST_CODE_OF[d]] + DIST_EXTRA_OF[d];
+  // Effective cost lengths: a symbol the model table does not cover is not
+  // free -- charge the maximum code length (15). (v2 charged 0, which made
+  // the DP prefer literals over matches whenever the model alphabet was
+  // small, e.g. with per-block tables; the parse then reinforced itself.)
+  const effLit = scratch.effLit || (scratch.effLit = new Int32Array(288));
+  const effDist = scratch.effDist || (scratch.effDist = new Int32Array(32));
+  for (let i = 0; i < 288; i++) effLit[i] = litLen[i] > 0 ? litLen[i] : 15;
+  for (let i = 0; i < 32; i++) effDist[i] = distLen[i] > 0 ? distLen[i] : 15;
+  for (let l = 3; l <= 258; l++) lenCost[l] = effLit[LEN_CODE_OF[l]] + LEN_EXTRA_OF[l];
+  for (let d = 1; d <= 32768; d++) distCost[d] = effDist[DIST_CODE_OF[d]] + DIST_EXTRA_OF[d];
   const cand = scratch.cand;
   cost[end] = 0;
   for (let i = end - 1; i >= start; i--) {
-    let best = litLen[data[i]] + cost[i + 1];
+    let best = effLit[data[i]] + cost[i + 1];
     let bl = 0;
     let bd = 0;
     const ml = Math.min(mlen[i], end - i);
@@ -919,6 +927,219 @@ function emitDynamicBlock(bw, tokens, litLen, distLen, isFinal) {
     }
   }
   bw.code(litCodes[256], litLen[256]);
+}
+
+
+/* ---------- fixed-Huffman block alternative ---------- */
+const FIXED_LIT_LEN = (() => { const a = new Int32Array(288); for (let i = 0; i < 288; i++) a[i] = i < 144 ? 8 : i < 256 ? 9 : i < 280 ? 7 : 8; return a; })();
+const FIXED_DIST_LEN = (() => { const a = new Int32Array(32); for (let i = 0; i < 30; i++) a[i] = 5; return a; })();
+const FIXED_LIT_CODES = canonicalCodes(FIXED_LIT_LEN);
+const FIXED_DIST_CODES = canonicalCodes(FIXED_DIST_LEN);
+
+function emitFixedBlock(bw, tokens, isFinal) {
+  const litCodes = FIXED_LIT_CODES;
+  const distCodes = FIXED_DIST_CODES;
+  bw.bits(isFinal ? 1 : 0, 1);
+  bw.bits(1, 2);
+  for (let t = 0; t < tokens.length; t++) {
+    const tok = tokens[t];
+    if (tok >= 0) bw.code(litCodes[tok], FIXED_LIT_LEN[tok]);
+    else {
+      const l = -tok; const d = tokens[++t];
+      const lc = LEN_CODE_OF[l];
+      bw.code(litCodes[lc], FIXED_LIT_LEN[lc]);
+      const le = LEN_EXTRA_OF[l];
+      if (le > 0) bw.bits(l - LENGTH_BASE[lc - 257], le);
+      const dc = DIST_CODE_OF[d];
+      bw.code(distCodes[dc], FIXED_DIST_LEN[dc]);
+      const de = DIST_EXTRA_OF[d];
+      if (de > 0) bw.bits(d - DIST_BASE[dc], de);
+    }
+  }
+  bw.code(litCodes[256], FIXED_LIT_LEN[256]);
+}
+
+function fixedBlockBits(tokens) {
+  let n = 3;
+  for (let t = 0; t < tokens.length; t++) {
+    const tok = tokens[t];
+    if (tok >= 0) n += FIXED_LIT_LEN[tok];
+    else {
+      const l = -tok; const d = tokens[++t];
+      const lc = LEN_CODE_OF[l];
+      n += FIXED_LIT_LEN[lc] + LEN_EXTRA_OF[l] + FIXED_DIST_LEN[DIST_CODE_OF[d]] + DIST_EXTRA_OF[d];
+    }
+  }
+  return n + FIXED_LIT_LEN[256];
+}
+
+/* ---------- token-level block splitting + segment reparse ---------- */
+
+function segmentTables(tokens, a, b) {
+  const litFreq = new Float64Array(288);
+  const distFreq = new Float64Array(32);
+  for (let t = a; t < b; t++) {
+    const tok = tokens[t];
+    if (tok >= 0) litFreq[tok]++;
+    else { litFreq[LEN_CODE_OF[-tok]]++; distFreq[DIST_CODE_OF[tokens[t + 1]]]++; t++; }
+  }
+  litFreq[256]++;
+  return tablesFromFreq(litFreq, distFreq);
+}
+
+function segmentBits(tokens, a, b) {
+  const tt = segmentTables(tokens, a, b);
+  const cw = new CountingWriter();
+  emitDynamicBlock(cw, tokens.slice(a, b), tt.litLen, tt.distLen, false);
+  return cw.n;
+}
+
+// Find split points (token boundaries near multiples of `step` data bytes,
+// segments spanning at most `maxSpan` boundary steps) minimising the exact
+// emitted bits of the given parse when each segment gets its own tables.
+function bestTokenSplit(tokens, step, maxSpan) {
+  const arrIdx = [];
+  const ends = [];
+  let pos = 0;
+  for (let t = 0; t < tokens.length; t++) {
+    const tok = tokens[t];
+    arrIdx.push(t);
+    if (tok >= 0) pos += 1; else { pos += -tok; t++; }
+    ends.push(pos);
+  }
+  const nTok = ends.length;
+  arrIdx.push(tokens.length);
+  const bounds = [0];
+  let k = 1;
+  for (let i = 0; i < nTok; i++) {
+    if (ends[i] >= k * step) { bounds.push(i + 1); k++; }
+  }
+  if (bounds[bounds.length - 1] !== nTok) bounds.push(nTok);
+  const K = bounds.length;
+  const dp = new Float64Array(K).fill(Infinity);
+  const from = new Int32Array(K).fill(-1);
+  dp[0] = 0;
+  const cache = new Map();
+  const segCost = (i, j) => {
+    const key = i * 8192 + j;
+    let c = cache.get(key);
+    if (c === undefined) { c = segmentBits(tokens, arrIdx[bounds[i]], arrIdx[bounds[j]]); cache.set(key, c); }
+    return c;
+  };
+  for (let j = 1; j < K; j++) {
+    for (let i = 0; i < j; i++) {
+      if (j - i > maxSpan) continue;
+      const c = dp[i] + segCost(i, j);
+      if (c < dp[j]) { dp[j] = c; from[j] = i; }
+    }
+  }
+  const segs = [];
+  const dsegs = [];
+  let j = K - 1;
+  while (j > 0) {
+    const i = from[j];
+    segs.push([arrIdx[bounds[i]], arrIdx[bounds[j]]]);
+    dsegs.push([bounds[i] === 0 ? 0 : ends[bounds[i] - 1], ends[bounds[j] - 1]]);
+    j = i;
+  }
+  segs.reverse();
+  dsegs.reverse();
+  return { segs, dsegs, bits: dp[K - 1] };
+}
+
+/* Strong deflate: one optimal parse of the whole stream, then the best of
+   {single dynamic block, fixed-Huffman block, token-split blocks,
+   token-split blocks with each segment re-parsed under its own tables}. */
+function deflateStrong(data, reparseRounds, fixedStream) {
+  const n = data.length;
+  const M = findMatches(data, 128, 2);
+  const { mlen, mdist } = M;
+  const scratch = {
+    cost: new Float64Array(n + 1),
+    pickLen: new Int32Array(n + 1),
+    pickDist: new Int32Array(n + 1),
+    lenCost: new Float64Array(259),
+    distCost: new Float64Array(32769),
+    cand: [],
+  };
+  let model = greedyTokens(data, mlen, mdist, 0, n);
+  let best = null;
+  let bestBits = Infinity;
+  let stale = 0;
+  for (let round = 0; round < 2; round++) {
+    const modelTables = tablesFromFreq(model.litFreq, model.distFreq);
+    const parsed = parseOptimal(data, M, modelTables.litLen, modelTables.distLen, 0, n, scratch);
+    const finalTables = tablesFromFreq(parsed.litFreq, parsed.distFreq);
+    const counter = new CountingWriter();
+    emitDynamicBlock(counter, parsed.tokens, finalTables.litLen, finalTables.distLen, true);
+    if (counter.n < bestBits) {
+      bestBits = counter.n;
+      best = { tokens: parsed.tokens, litLen: finalTables.litLen, distLen: finalTables.distLen };
+      stale = 0;
+    } else if (++stale >= 2) break;
+    model = parsed;
+  }
+  let mode = 'dyn';
+  const fb = fixedBlockBits(best.tokens);
+  if (fb < bestBits) { bestBits = fb; mode = 'fixed'; }
+  const split = bestTokenSplit(best.tokens, fixedStream && n > 3 * 1024 * 1024 ? 160 * 1024 : 128 * 1024, n > 2500000 ? 6 : 8);
+  if (split.bits < bestBits) { bestBits = split.bits; mode = 'split'; }
+  let segOut = null;
+  if (reparseRounds > 0) {
+    let totalBits = 0;
+    segOut = [];
+    for (let si = 0; si < split.segs.length; si++) {
+      const [a, b] = split.segs[si];
+      const [d0, d1] = split.dsegs[si];
+      const origBits = segmentBits(best.tokens, a, b);
+      let segTokens = null;
+      let segBits = origBits;
+      if (d1 > d0) {
+        let modelT = segmentTables(best.tokens, a, b);
+        let prevBits = Infinity;
+        for (let r = 0; r < reparseRounds; r++) {
+          const parsed = parseOptimal(data, M, modelT.litLen, modelT.distLen, d0, d1, scratch);
+          const ft = tablesFromFreq(parsed.litFreq, parsed.distFreq);
+          const cw = new CountingWriter();
+          emitDynamicBlock(cw, parsed.tokens, ft.litLen, ft.distLen, false);
+          if (cw.n < segBits) { segBits = cw.n; segTokens = parsed.tokens; }
+          modelT = ft;
+          // Converged: a round that buys less than 0.5% ends the iteration.
+          if (prevBits !== Infinity && prevBits - segBits < prevBits * 0.005) break;
+          prevBits = segBits;
+        }
+      }
+      totalBits += segBits;
+      segOut.push(segTokens || best.tokens.slice(a, b));
+    }
+    if (totalBits < bestBits) { bestBits = totalBits; mode = 'splitre'; }
+  }
+  const bw = new BitWriter();
+  if (mode === 'fixed') emitFixedBlock(bw, best.tokens, true);
+  else if (mode === 'splitre') {
+    segOut.forEach((toks, idx) => {
+      const tt = segmentTables(toks, 0, toks.length);
+      emitDynamicBlock(bw, toks, tt.litLen, tt.distLen, idx === segOut.length - 1);
+    });
+  } else if (mode === 'split') {
+    split.segs.forEach(([a, b], idx) => {
+      const tt = segmentTables(best.tokens, a, b);
+      emitDynamicBlock(bw, best.tokens.slice(a, b), tt.litLen, tt.distLen, idx === split.segs.length - 1);
+    });
+  } else {
+    emitDynamicBlock(bw, best.tokens, best.litLen, best.distLen, true);
+  }
+  const body = bw.finish();
+  const out = new Uint8Array(body.length + 6);
+  out[0] = 0x78;
+  out[1] = 0xda;
+  out.set(body, 2);
+  const ad = adler32(data);
+  out[out.length - 4] = (ad >>> 24) & 0xff;
+  out[out.length - 3] = (ad >>> 16) & 0xff;
+  out[out.length - 2] = (ad >>> 8) & 0xff;
+  out[out.length - 1] = ad & 0xff;
+  return out;
 }
 
 /* ---------- adler32 + zlib framing ---------- */
